@@ -3,7 +3,15 @@ open! Async
 open Magic_trace_lib
 module Time_ns = Time_ns_unix
 
-let run ?(debug = false) ?events_writer ?ocaml_exception_info ~trace_scope file =
+let run
+  ?(debug = false)
+  ?(trace_writer = (module Trace_writer : Trace_writer_implementation_intf.S))
+  ?events_writer
+  ?ocaml_exception_info
+  ~trace_scope
+  file
+  =
+  let (module Trace_writer : Trace_writer_implementation_intf.S) = trace_writer in
   (* CR-someday cgaebel: Get the git root by shelling out to `git rev-parse --show-toplevel`.
      This works, but is ridiculous. *)
   let git_root = "../../.." in
@@ -47,9 +55,9 @@ let run ?(debug = false) ?events_writer ?ocaml_exception_info ~trace_scope file 
     let write_counter ~args:_ ~thread:_ ~name:_ ~time:_ : unit = ()
   end
   in
-  Magic_trace_lib.Trace_writer.debug := debug;
+  Trace_writer.debug := debug;
   Exn.protect
-    ~finally:(fun () -> Magic_trace_lib.Trace_writer.debug := false)
+    ~finally:(fun () -> Trace_writer.debug := false)
     ~f:(fun () ->
       let trace_writer =
         Trace_writer.create_expert

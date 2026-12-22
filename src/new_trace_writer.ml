@@ -62,6 +62,7 @@ module Thread_info = struct
   module New_trace_segment_kind = struct
     type t =
       | Independent
+      | Independent_starting_at of Timestamp.t
       | Continuing_from_current
   end
 
@@ -69,6 +70,8 @@ module Thread_info = struct
     let new_trace_segment =
       match kind with
       | Independent -> Trace_segment.create t.ocaml_exception_info
+      | Independent_starting_at start_time ->
+        Trace_segment.create ~start_time t.ocaml_exception_info
       | Continuing_from_current ->
         let #(current, ~in_filtered_region:_) = Nonempty_vec.last t.trace_segments in
         Trace_segment.create_continuing_from current
@@ -509,6 +512,19 @@ and write_event' (T t) ?events_writer event =
     (match event_value with
      | { Event.Ok.thread = _; time = _; data = Trace _ as data; in_transaction = _ } ->
        (* TODO Re-add the assertion from the old trace-writer on impossible [kind, trace_state_change] combinations *)
+       let () =
+         let #(trace_segment, ~in_filtered_region:_) =
+           Nonempty_vec.last thread_info.trace_segments
+         in
+         if Trace_segment.is_switch_to_unseen_goroutine trace_segment data
+         then (
+           let time = Timestamp.create (time :> Time_ns.Span.t) in
+           Trace_segment.return_to_root trace_segment time;
+           Thread_info.start_new_trace_segment
+             thread_info
+             ~in_filtered_region:t.in_filtered_region
+             ~kind:(Independent_starting_at time))
+       in
        Thread_info.add_event_to_trace_segment thread_info data (time :> Time_ns.Span.t)
      | { Event.Ok.thread = _
        ; time = _
