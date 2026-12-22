@@ -15,6 +15,8 @@ open! Async
    It's hard to keep people engaged when reading diffs of massive tests. *)
 val run
   :  ?debug:bool
+  -> ?trace_writer:(module Magic_trace_lib.Trace_writer_implementation_intf.S)
+       (** Defaults to [Magic_trace_lib.Trace_writer]. *)
   -> ?events_writer:Magic_trace_lib.Tracing_tool_output.events_writer
   -> ?ocaml_exception_info:Magic_trace_lib.Ocaml_exception_info.t
   -> trace_scope:Magic_trace_lib.Trace_scope.t

@@ -386,13 +386,13 @@ type t =
   ; mutable last_known_location : Location.t
   }
 
-let create ocaml_exception_info =
+let create ?(start_time = Timestamp.zero) ocaml_exception_info =
   let root = Frame.Sentinel.create () in
   { root
-  ; last_event_time = Timestamp.zero
+  ; last_event_time = start_time
   ; callstacks =
       Nonempty_vec.create
-        (#{ time = Timestamp.zero
+        (#{ time = start_time
           ; leaf = (root :> Frame.t)
           ; control_flow = Return { distance = 0 }
           }
@@ -893,6 +893,58 @@ let handle_ocaml_exception (t : t) (time : Timestamp.t) ~(dst : Location.t) =
          ~and_insert_physical_frame_too:false)
 ;;
 
+(* Go (the programming language) multiplexes goroutines onto OS threads, and switches
+   between them in [gogo] (which [runtime.gogo] jumps to). [gogo] restores a goroutine's
+   saved registers and then jumps to its saved program counter, so to us it looks like a
+   plain jump out of [gogo] into the middle of some unrelated function.
+
+   If we treated that jump like a tail-call, every goroutine switch would leave the
+   scheduler's frames (e.g. [runtime.mcall -> runtime.park_m -> runtime.schedule ->
+   runtime.execute]) open beneath the resumed goroutine, and callstacks would grow without
+   bound over the course of a trace.
+
+   The saved program counter is always just after a call instruction in the goroutine
+   being resumed (e.g. the [call runtime.mcall] in [runtime.gopark], or the call into
+   [runtime.morestack] in a function prologue). So the jump out of [gogo] really behaves
+   like a return, possibly a long one, to a function that is already on the stack, and we
+   handle it exactly like a return.
+
+   If [dst] isn't on the stack, we are switching to a goroutine we never saw being
+   suspended (e.g. one that is starting for the first time). Its callstack shares nothing
+   with the current one, so [New_trace_writer] ends every frame (see [return_to_root]) and
+   starts an independent trace segment instead of calling [add_event] on this one (see
+   [is_switch_to_unseen_goroutine]).
+
+   We look for [dst] by symbol, because without tracking stack pointers we can't tell two
+   goroutines suspended in the same function apart. *)
+let is_go_goroutine_switch ~(src : Location.t) ~(dst : Location.t) =
+  match src.symbol with
+  | From_perf "gogo" -> not (Symbol.equal src.symbol dst.symbol)
+  | _ -> false
+;;
+
+let is_switch_to_unseen_goroutine t (event : Event.Ok.Data.t) =
+  match event with
+  | Trace { trace_state_change = None; kind = Some Jump; src; dst }
+    when is_go_goroutine_switch ~src ~dst ->
+    (match current_physical_frame t with
+     | #({ parent = Null; _ }, ~distance:_) -> false
+     | #({ parent = This parent_frame; _ }, ~distance:_) ->
+       (match Frame.find parent_frame dst.symbol with
+        | #(This _, ..) -> false
+        | #(Null, ..) -> true))
+  | _ -> false
+;;
+
+let return_to_root t time =
+  match Frame.find_ancestor (current_frame t) ~ancestor:(t.root :> Frame.t) with
+  | #(~distance:(This distance), ..) when distance > 0 ->
+    Nonempty_vec.push_back
+      t.callstacks
+      #{ time; leaf = (t.root :> Frame.t); control_flow = Return { distance } }
+  | #(~distance:(This _ | Null), ..) -> ()
+;;
+
 let[@cold] print (event : Event.Ok.Data.t) (time : Timestamp.t) =
   match event with
   | Trace { kind; src; dst; trace_state_change } ->
@@ -986,6 +1038,7 @@ let add_event (t : t) (event : Event.Ok.Data.t) (time : Timestamp.t) =
      (match kind with
       | (Return | Jump | Interrupt) when is_ocaml_exception_handler t ~dst ->
         handle_ocaml_exception t time ~dst
+      | Jump when is_go_goroutine_switch ~src ~dst -> handle_return t time ~dst
       | Call | Syscall | Hardware_interrupt | Interrupt -> handle_call t time ~src ~dst
       | Return | Sysret | Iret -> handle_return t time ~dst
       | Jump | Tx_abort | Async -> handle_jump t time ~src ~dst)

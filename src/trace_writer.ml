@@ -566,7 +566,7 @@ let call t thread_info ~time ~location =
   Callstack.push thread_info.callstack location
 ;;
 
-let ret_without_checking_for_go_hacks t (thread_info : _ Thread_info.t) ~time =
+let ret t (thread_info : _ Thread_info.t) ~time =
   match Callstack.pop thread_info.callstack with
   | Some { symbol; _ } -> add_event t thread_info time { symbol; kind = Ret }
   | None ->
@@ -582,7 +582,6 @@ let ret_without_checking_for_go_hacks t (thread_info : _ Thread_info.t) ~time =
 ;;
 
 let rec clear_callstack t (thread_info : _ Thread_info.t) ~time =
-  let ret = ret_without_checking_for_go_hacks in
   match Callstack.top thread_info.callstack with
   | None -> ()
   | Some _ ->
@@ -612,79 +611,6 @@ let end_of_thread t (thread_info : _ Thread_info.t) ~time ~is_kernel_address : u
   Thread_info.set_callstack thread_info ~is_kernel_address ~time
 ;;
 
-(* Go (the programming language) has coroutines known as goroutines. The function [gogo] jumps
-   from one goroutine to the next. Since [gogo] can jump anywhere, it's a shining example of what
-   magic-trace can't handle out of the box. So, we hack it.
-
-   Most of the time, control flow returns parallel to (i.e. as if jumped from) the previous caller
-   of [runtime.mcall] or [runtime.morestack.abi0].
-
-   At startup (and maybe other situations?), gogo clears all callstacks and executes [main]. *)
-module Go_hacks : sig
-  val ret_track_gogo
-    :  'a inner
-    -> 'a Thread_info.t
-    -> time:Mapped_time.t
-    -> returned_from:Symbol.t option
-    -> unit
-end = struct
-  let is_gogo (symbol : Symbol.t) =
-    match symbol with
-    | From_perf "gogo" -> true
-    | _ -> false
-  ;;
-
-  let is_known_gogo_destination (location : Event.Location.t) =
-    match location with
-    | { symbol = From_perf ("runtime.mcall" | "runtime.morestack.abi0"); _ } -> true
-    | _ -> false
-  ;;
-
-  let current_stack_contains_known_gogo_destination (thread_info : _ Thread_info.t) =
-    Stack.find thread_info.callstack.stack ~f:(fun location ->
-      is_known_gogo_destination location)
-    |> Option.is_some
-  ;;
-
-  let rec pop_until_gogo_destination t (thread_info : _ Thread_info.t) ~time =
-    let ret = ret_without_checking_for_go_hacks in
-    match Callstack.top thread_info.callstack with
-    | None -> ()
-    | Some location ->
-      ret t thread_info ~time;
-      (* Return one past the known gogo destination. This hack is necessary because:
-
-         - all gogo-destination functions are jumped into and out of
-         - magic-trace translates the jump returning from gogo-destination into a ret/call pair
-         - this runs on the ret, but the call is to gogo-destination's caller and we don't
-           want a second stack frame for that.
-
-         This is a little janky because you see a stack frame momentarily end then start back
-         up again on every [gogo]. I think that's a small price to pay to keep all the Go hacks
-         in one place. *)
-      if is_known_gogo_destination location
-      then ret t thread_info ~time
-      else pop_until_gogo_destination t thread_info ~time
-  ;;
-
-  let ret_track_gogo t thread_info ~time ~returned_from =
-    let is_ret_from_gogo = Option.value_map ~f:is_gogo returned_from ~default:false in
-    if is_ret_from_gogo
-    then
-      if current_stack_contains_known_gogo_destination thread_info
-      then pop_until_gogo_destination t thread_info ~time
-      else end_of_thread t thread_info ~time ~is_kernel_address:false
-  ;;
-end
-
-let ret t (thread_info : _ Thread_info.t) ~time : unit =
-  let returned_from =
-    Callstack.top thread_info.callstack |> Option.map ~f:Event.Location.symbol
-  in
-  ret_without_checking_for_go_hacks t thread_info ~time;
-  Go_hacks.ret_track_gogo t thread_info ~time ~returned_from
-;;
-
 let check_current_symbol
   t
   (thread_info : _ Thread_info.t)
@@ -712,6 +638,61 @@ let check_current_symbol
     write_pending_event t thread_info thread_info.callstack.create_time ev;
     Callstack.push thread_info.callstack location
 ;;
+
+(* Go (the programming language) multiplexes goroutines onto OS threads, and switches
+   between them in [gogo] (which [runtime.gogo] jumps to). [gogo] restores a goroutine's
+   saved registers and then jumps to its saved program counter, so to us it looks like a
+   plain jump out of [gogo] into the middle of some unrelated function.
+
+   The saved program counter is always just after a call instruction in the goroutine
+   being resumed (e.g. the [call runtime.mcall] in [runtime.gopark], or the call into
+   [runtime.morestack] in a function prologue). So the jump out of [gogo] really behaves
+   like a return, possibly a long one, to a function that is already on the stack: we
+   pop frames until [dst] is on top. If [dst] isn't on the stack, we are switching to a
+   goroutine we never saw being suspended (e.g. one that is starting for the first time).
+   Its callstack shares nothing with the current one, so we end every frame and start
+   over from [dst].
+
+   We look for [dst] by symbol, because without tracking stack pointers we can't tell two
+   goroutines suspended in the same function apart. *)
+module Go_hacks : sig
+  val is_goroutine_switch : src:Event.Location.t -> dst:Event.Location.t -> bool
+
+  val switch_goroutine
+    :  'a inner
+    -> 'a Thread_info.t
+    -> time:Mapped_time.t
+    -> dst:Event.Location.t
+    -> unit
+end = struct
+  let is_goroutine_switch ~(src : Event.Location.t) ~(dst : Event.Location.t) =
+    match src.symbol with
+    | From_perf "gogo" -> not ([%compare.equal: Symbol.t] src.symbol dst.symbol)
+    | _ -> false
+  ;;
+
+  let rec pop_until_symbol t (thread_info : _ Thread_info.t) ~time ~symbol =
+    match Callstack.top thread_info.callstack with
+    | Some location when [%compare.equal: Symbol.t] location.symbol symbol -> ()
+    | None -> ()
+    | Some _ ->
+      ret t thread_info ~time;
+      pop_until_symbol t thread_info ~time ~symbol
+  ;;
+
+  let switch_goroutine t (thread_info : _ Thread_info.t) ~time ~(dst : Event.Location.t) =
+    (* Return from [gogo] itself. *)
+    ret t thread_info ~time;
+    let dst_is_on_stack =
+      Stack.exists thread_info.callstack.stack ~f:(fun location ->
+        [%compare.equal: Symbol.t] location.symbol dst.symbol)
+    in
+    if dst_is_on_stack
+    then pop_until_symbol t thread_info ~time ~symbol:dst.symbol
+    else end_of_thread t thread_info ~time ~is_kernel_address:false;
+    check_current_symbol t thread_info ~time dst
+  ;;
+end
 
 (* OCaml-specific hacks around tracking exception control flow. Supports two
    modes.
@@ -744,9 +725,6 @@ module Ocaml_hacks : sig
     -> Event.Location.t
     -> unit
 end = struct
-  (* It's ocaml, not go. *)
-  let ret = ret_without_checking_for_go_hacks
-
   let unwind_stack t (thread_info : _ Thread_info.t) ~time ~frames_to_unwind diff =
     for _ = 0 to !frames_to_unwind + diff do
       ret t thread_info ~time
@@ -1226,6 +1204,8 @@ and write_event' (T t) ?events_writer event =
                ~time;
              check_current_symbol t thread_info ~time dst)
         | Some Tx_abort, None -> check_current_symbol t thread_info ~time dst
+        | Some Jump, None when Go_hacks.is_goroutine_switch ~src ~dst ->
+          Go_hacks.switch_goroutine t thread_info ~time ~dst
         | Some (Jump | Interrupt), None ->
           Ocaml_hacks.check_current_symbol_track_entertraps t thread_info ~time dst
         (* (None, _) comes up when perf spews something magic-trace doesn't recognize.
