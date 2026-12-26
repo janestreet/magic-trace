@@ -21,7 +21,7 @@ let perf_callstack_entry_re = Re.Perl.re "^\t *([0-9a-f]+) (.*)$" |> Re.compile
 
 let perf_branches_event_re =
   Re.Perl.re
-    {|^ *(call|return|tr strt(?: jmp)?|syscall|sysret|hw int|iret|int|tx abrt|tr end|tr strt tr end|tr end  (?:async|call|return|syscall|sysret|iret|int)|jmp|jcc) +(\(x\) +)?([0-9a-f]+) (.*) => +([0-9a-f]+) (.*)$|}
+    {|^ *(call|return|tr strt(?: jmp)?|syscall|sysret|hw int|iret|int|tx abrt|tr end|tr strt tr end|tr end  (?:async|call|return|syscall|sysret|iret|int|vmentry|vmexit)|jmp|jcc|vmentry|vmexit) +(\(x\) +)?([0-9a-f]+) (.*) => +([0-9a-f]+) (.*)$|}
   |> Re.compile
 ;;
 
@@ -287,6 +287,10 @@ let parse_perf_branches_event ?perf_maps (thread : Event.Thread.t) time line : E
       | "sysret" -> Some Sysret
       | "async" -> Some Async
       | "tx abrt" -> Some Tx_abort
+      (* Transitions into and out of a virtual machine, seen when tracing the kernel of a
+         KVM host. We don't model guests, so these don't affect the callstack beyond any
+         [trace_state_change] they carry. *)
+      | "vmentry" | "vmexit" -> None
       | "" -> None
       | _ ->
         printf "Warning: skipping unrecognized perf output: %s\n%!" line;
@@ -754,6 +758,39 @@ module%test _ = struct
            (data
             (Trace (trace_state_change End) (kind Async) (src 0x7f6fce0b71f4)
              (dst 0x0)))))) |}]
+  ;;
+
+  let%expect_test "vmentry" =
+    check
+      {| 25375/25375 4509191.343298468:                            1   branches:k:   vmentry              ffffffffc0a01234 __vmx_vcpu_run+0x74 (/lib/modules/kvm-intel.ko) => ffffffff81000000 [unknown] ([unknown])|};
+    [%expect
+      {|
+      ((Ok
+        ((thread ((pid (25375)) (tid (25375)))) (time 52d4h33m11.343298468s)
+         (data (Trace (src -0x3f5fedcc) (dst -0x7f000000))))))
+      |}]
+  ;;
+
+  let%expect_test "tr end  vmentry" =
+    check
+      {| 25375/25375 4509191.343298468:                            1   branches:k:   tr end  vmentry      ffffffffc0a01234 __vmx_vcpu_run+0x74 (/lib/modules/kvm-intel.ko) =>                0 [unknown] ([unknown])|};
+    [%expect
+      {|
+      ((Ok
+        ((thread ((pid (25375)) (tid (25375)))) (time 52d4h33m11.343298468s)
+         (data (Trace (trace_state_change End) (src -0x3f5fedcc) (dst 0x0))))))
+      |}]
+  ;;
+
+  let%expect_test "vmexit" =
+    check
+      {| 25375/25375 4509191.343298468:                            1   branches:k:   vmexit               ffffffff81000000 [unknown] ([unknown]) => ffffffffc0a01260 vmx_vmexit+0x0 (/lib/modules/kvm-intel.ko)|};
+    [%expect
+      {|
+      ((Ok
+        ((thread ((pid (25375)) (tid (25375)))) (time 52d4h33m11.343298468s)
+         (data (Trace (src -0x7f000000) (dst -0x3f5feda0))))))
+      |}]
   ;;
 end
 
