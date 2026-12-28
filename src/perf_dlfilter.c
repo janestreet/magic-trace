@@ -9,6 +9,14 @@ int filter_event(void *data, const struct perf_dlfilter_sample *sample,
                  void *ctx);
 int filter_event_early(void *data, const struct perf_dlfilter_sample *sample,
                        void *ctx) {
+  // Only skip jumps within a symbol. Recursive calls and returns change
+  // the stack even when both addresses resolve to the same symbol.
+  const __u32 flags = sample->flags & ~PERF_DLFILTER_FLAG_IN_TX;
+  if (flags != PERF_DLFILTER_FLAG_BRANCH &&
+      flags != (PERF_DLFILTER_FLAG_BRANCH | PERF_DLFILTER_FLAG_CONDITIONAL)) {
+    return 0;
+  }
+
   const struct perf_dlfilter_al *resolved_ip =
       perf_dlfilter_fns.resolve_ip(ctx);
   const struct perf_dlfilter_al *resolved_addr =

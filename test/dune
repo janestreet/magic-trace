@@ -11,3 +11,17 @@
   magic_trace_lib)
  (preprocess
   (pps ppx_jane)))
+
+(rule
+ (target perf_dlfilter_test.exe)
+ (deps
+  (:test perf_dlfilter_test.c)
+  (:filter ../src/perf_dlfilter.c)
+  ../src/perf_dlfilter.h)
+ (action
+  (run %{bin:gcc} -I../src %{test} %{filter} -o %{target})))
+
+(rule
+ (alias runtest)
+ (action
+  (run ./perf_dlfilter_test.exe)))
