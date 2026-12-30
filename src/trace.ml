@@ -579,9 +579,25 @@ module Make_commands (Backend : Backend_intf.S) = struct
           dir, false
         | None -> Filename_unix.temp_dir "magic_trace" "", true
       in
+      let rec rm_rf path =
+        match Core_unix.lstat path with
+        | { st_kind = S_DIR; _ } ->
+          Array.iter (Sys_unix.readdir path) ~f:(fun entry ->
+            if String.(entry <> "." && entry <> "..") then rm_rf (path ^/ entry));
+          Core_unix.rmdir path
+        | _ -> Core_unix.unlink path
+        | exception Core_unix.Unix_error (ENOENT, _, _) -> ()
+      in
       Monitor.protect
         ~finally:(fun () ->
-          if cleanup then Shell.rm ~r:() ~f:() record_dir;
+          if cleanup
+          then (
+            try rm_rf record_dir with
+            | exn ->
+              Core.eprintf
+                !"Warning: failed to remove temporary directory %s: %{Exn}\n%!"
+                record_dir
+                exn);
           Deferred.unit)
         (fun () ->
           f

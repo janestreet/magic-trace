@@ -26,7 +26,8 @@ let perf_branches_event_re =
 ;;
 
 let perf_cbr_event_re =
-  Re.Perl.re {|^ *([a-z )(]*)? +cbr: +([0-9]+ +freq: +([0-9]+) MHz)?(.*)$|} |> Re.compile
+  Re.Perl.re {|^ *([a-zA-Z )(]*)? +cbr: +([0-9]+ +freq: +([0-9]+) MHz)?(.*)$|}
+  |> Re.compile
 ;;
 
 let trace_error_re =
@@ -96,7 +97,7 @@ let parse_event_header line =
         | "branches" -> `Branches
         | "cbr" -> `Cbr
         | "psb" -> `Psb
-        | "cycles" -> `Cycles
+        | "cycles" | "cpu-clock" -> `Cycles
         | "branch-misses" -> `Branch_misses
         | "cache-misses" -> `Cache_misses
         | _ ->
@@ -648,6 +649,18 @@ module%test _ = struct
            (data (Power (freq 4500)))))) |}]
   ;;
 
+  let%expect_test "cbr event with uppercase D flag" =
+    check
+      " 377433/377433  1693789.232275122:          1                        cbr:   \
+       D                      cbr: 36 freq: 3629 MHz (450%)                 0     \
+       6143f240a145 main+0x1c (/root/foo)";
+    [%expect
+      {|
+        ((Ok
+          ((thread ((pid (377433)) (tid (377433)))) (time 19d14h29m49.232275122s)
+           (data (Power (freq 3629)))))) |}]
+  ;;
+
   (* Expected [None] because we ignore these events currently. *)
   let%expect_test "power event psb offs" =
     check
@@ -687,6 +700,26 @@ module%test _ = struct
                0x7f9bd46ae1e8 0x7f9bd48c9d0c 0x7f9bd44521a2 0x7f9bd48c9ac2
                0x7f9bd44521a2 0x7f9bd48ca184 0x7f9bd48bf6b0 0x7f9bd48bd18f
                0x7f9bd48c1d80 -0x68dfef00))))))) |}]
+  ;;
+
+  let%expect_test "cpu-clock sampled callstack" =
+    check
+      "647317/647317 529215.810279538:     100000 cpu-clock:uH: \n\
+       \t         687bd57 check_action_pending+0x7 (redacted)\n\
+       \t         684ddfd caml_thread_restore_runtime_state+0x151 (redacted)\n\
+       \t         684de81 caml_thread_leave_blocking_section+0xd (redacted)";
+    [%expect
+      {|
+      ((Ok
+        ((thread ((pid (647317)) (tid (647317)))) (time 6d3h15.810279538s)
+         (data (Stacktrace_sample (callstack (0x684de81 0x684ddfd 0x687bd57)))))))
+      |}];
+    check "225303/225303 66761.600443943:     100000 cpu-clock:uH: ";
+    [%expect
+      {|
+        ((Ok
+          ((thread ((pid (225303)) (tid (225303)))) (time 18h32m41.600443943s)
+           (data (Stacktrace_sample (callstack ())))))) |}]
   ;;
 
   let%expect_test "cache-misses event with ipt" =
