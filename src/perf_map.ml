@@ -216,8 +216,70 @@ let symbol (t : t) ~addr =
   | None -> None
   | Some (_, location) ->
     assert (Int64.(location.start_addr <= addr));
-    Option.some_if Int64.(location.start_addr + of_int location.size < addr) location
+    let offset = Int64.(addr - location.start_addr) in
+    Option.some_if Int64.(offset >= 0L && offset < of_int location.size) location
 ;;
+
+module%test _ = struct
+  open Core
+
+  let%expect_test "symbol lookup" =
+    let sample =
+      {|1000 10 foo
+2000 10 bar
+3000 0 empty
+7ffffffffffffff0 20 near_max
+fffffffffffffff0 10 high_addr
+|}
+    in
+    let map =
+      String.split sample ~on:'\n'
+      |> Sequence.of_list
+      |> Sequence.filter_map ~f:parse_line
+      |> map_of_sequence_prefer_later
+    in
+    List.iter
+      [ 0x0500L
+      ; 0x1000L
+      ; 0x1004L
+      ; 0x100fL
+      ; 0x1010L
+      ; 0x1500L
+      ; 0x2000L
+      ; 0x2008L
+      ; 0x2010L
+      ; 0x3000L
+      ; 0x3004L
+      ; 0x7ffffffffffffff0L
+      ; 0x7fffffffffffffffL
+      ; 0xfffffffffffffff0L
+      ; 0xfffffffffffffff8L
+      ; 0xffffffffffffffffL
+      ]
+      ~f:(fun addr ->
+        let fn = Option.map (symbol map ~addr) ~f:(fun loc -> loc.function_) in
+        print_s [%message "" (addr : Int64.Hex.t) (fn : string option)]);
+    [%expect
+      {|
+      ((addr 0x500) (fn ()))
+      ((addr 0x1000) (fn (foo)))
+      ((addr 0x1004) (fn (foo)))
+      ((addr 0x100f) (fn (foo)))
+      ((addr 0x1010) (fn ()))
+      ((addr 0x1500) (fn ()))
+      ((addr 0x2000) (fn (bar)))
+      ((addr 0x2008) (fn (bar)))
+      ((addr 0x2010) (fn ()))
+      ((addr 0x3000) (fn ()))
+      ((addr 0x3004) (fn ()))
+      ((addr 0x7ffffffffffffff0) (fn (near_max)))
+      ((addr 0x7fffffffffffffff) (fn (near_max)))
+      ((addr -0x10) (fn (high_addr)))
+      ((addr -0x8) (fn (high_addr)))
+      ((addr -0x1) (fn (high_addr)))
+      |}]
+  ;;
+end
 
 module Table = struct
   type nonrec t = (Pid.t, t) Hashtbl.t
